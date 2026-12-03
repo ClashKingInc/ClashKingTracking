@@ -1072,52 +1072,35 @@ func (d *trackedClansDomain) resolveClanCWLWars(ctx context.Context, app *platfo
 	if len(rounds) == 0 {
 		return out, nil
 	}
-	latestSample, _, err := d.fetchCachedCWLWar(ctx, app, limiter, cache, rounds[len(rounds)-1][0])
+	latestTag, latest, err := d.findClanCWLWarCached(ctx, app, limiter, cache, clanTag, rounds[len(rounds)-1])
 	if err != nil {
 		return out, err
 	}
-	latestState := clashy.WarState(group.State)
-	if latestSample != nil {
-		latestState = latestSample.State
+	if latest != nil {
+		// War states can differ within a round while battle starts. Use the
+		// tracked clan's war so a group refresh cannot demote its active battle.
+		switch latest.war.State {
+		case clashy.WarStateInWar:
+			out.battleTag, out.battle = latestTag, latest
+			return out, nil
+		case clashy.WarStatePreparation:
+			out.preparationTag, out.preparation = latestTag, latest
+		case clashy.WarStateEnded:
+			return out, nil
+		}
 	}
-	battleIndex, preparationIndex := cwlRoundRoleIndexes(len(rounds), latestState)
-	if battleIndex >= 0 {
-		battleRound := rounds[battleIndex]
-		battleTag, battle, err := d.findClanCWLWarCached(ctx, app, limiter, cache, clanTag, battleRound)
+
+	// The previous round can still be in battle while the latest prepares.
+	if len(rounds) > 1 {
+		battleTag, battle, err := d.findClanCWLWarCached(ctx, app, limiter, cache, clanTag, rounds[len(rounds)-2])
 		if err != nil {
 			return out, err
 		}
-		if battle != nil && battle.war.State != clashy.WarStateEnded {
+		if battle != nil && battle.war.State == clashy.WarStateInWar {
 			out.battleTag, out.battle = battleTag, battle
 		}
 	}
-	if preparationIndex >= 0 {
-		preparationRound := rounds[preparationIndex]
-		preparationTag, preparation, err := d.findClanCWLWarCached(ctx, app, limiter, cache, clanTag, preparationRound)
-		if err != nil {
-			return out, err
-		}
-		if preparation != nil && preparation.war.State != clashy.WarStateEnded {
-			out.preparationTag, out.preparation = preparationTag, preparation
-		}
-	}
 	return out, nil
-}
-
-func cwlRoundRoleIndexes(roundCount int, latestState clashy.WarState) (current, preparation int) {
-	if roundCount <= 0 {
-		return -1, -1
-	}
-	// A preparation war remains a preparation war even during round one. The
-	// panel may display it only when the battle slot is empty. From round two
-	// onward yesterday's round can be in battle while the newest is preparing.
-	if latestState == clashy.WarStatePreparation {
-		if roundCount == 1 {
-			return -1, 0
-		}
-		return roundCount - 2, roundCount - 1
-	}
-	return roundCount - 1, -1
 }
 
 func validCWLWarTagRounds(group *clashy.ClanWarLeagueGroup) [][]string {
@@ -1212,11 +1195,16 @@ func (d *trackedClansDomain) handleCWLWarChange(
 	// owns an independent comparison snapshot.
 	snapshotKind := "cwlwar:" + strings.TrimPrefix(warTag, "#")
 	previous, raw, hasPrevious, changed, err := loadTrackedClanSnapshotChange(ctx, d.snapshots, d.snapshotPrefix, snapshotKind, clanTag, war, raw)
-	if err != nil || (!changed && !announce) {
+	if err != nil {
 		return err
 	}
-
 	newIdentity := !hasPrevious || previous == nil || !sameWarIdentity(*previous, war)
+	// The group checkpoint is saved after the war snapshot. A failed refresh
+	// or restart can replay a role change whose war phase already committed.
+	announce = announce && (newIdentity || previous.State != war.State)
+	if !changed && !announce {
+		return nil
+	}
 	if newIdentity {
 		scheduleKey, err := d.store.UpsertCurrentWar(ctx, clanTag, war, warTag)
 		if err != nil {

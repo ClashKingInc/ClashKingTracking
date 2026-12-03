@@ -57,10 +57,10 @@ func main() {
 	const appID = "999999999999992902"
 	const hook = "999999999999992903"
 	const channel = "999999999999992904"
-	var attack, preparation, transitionScenario atomic.Bool
+	var attack, preparation, transitionScenario, mixedRound atomic.Bool
 	var earlyFeeds atomic.Int32
 	var failClan atomic.Bool
-	var panels, feeds, groups atomic.Int32
+	var panels, feeds, groups, battleStarts atomic.Int32
 	now := time.Now().UTC()
 	stamp := func(t time.Time) string { return t.Format("20060102T150405.000Z") }
 	war := func() map[string]any {
@@ -95,15 +95,29 @@ func main() {
 		case strings.HasSuffix(r.URL.Path, "/webhooks/"+hook):
 			json.NewEncoder(w).Encode(map[string]any{"id": hook, "type": 1, "guild_id": guild, "channel_id": channel, "application_id": appID, "token": "fixture"})
 		case strings.Contains(r.URL.Path, "/webhooks/"+hook+"/fixture"):
-			var body map[string]any
+			var body struct {
+				Content string `json:"content"`
+				Embeds  []struct {
+					Fields []struct {
+						Name string `json:"name"`
+					} `json:"fields"`
+				} `json:"embeds"`
+			}
 			must(json.NewDecoder(r.Body).Decode(&body))
-			if content, _ := body["content"].(string); strings.Contains(content, "Already Hit") {
+			for _, embed := range body.Embeds {
+				for _, field := range embed.Fields {
+					if field.Name == "War Started Against" {
+						battleStarts.Add(1)
+					}
+				}
+			}
+			if content := body.Content; strings.Contains(content, "Already Hit") {
 				panic("replayed a historical attack")
 			} else if strings.Contains(content, "Early Hit") {
 				earlyFeeds.Add(1)
 			} else if strings.Contains(content, "Attacker") {
 				feeds.Add(1)
-			} else if body["embeds"] != nil {
+			} else if len(body.Embeds) > 0 {
 				panels.Add(1)
 			}
 			json.NewEncoder(w).Encode(map[string]any{"id": "999999999999992905", "channel_id": channel, "type": 0})
@@ -113,9 +127,18 @@ func main() {
 			if transitionScenario.Load() {
 				tag = "#CWLQ"
 			}
-			json.NewEncoder(w).Encode(map[string]any{"season": now.Format("2006-01"), "state": "inWar", "clans": []any{}, "rounds": []any{map[string]any{"warTags": []string{tag}}}})
+			tags := []string{tag}
+			if mixedRound.Load() {
+				tags = []string{"#CWLJ", tag}
+			}
+			json.NewEncoder(w).Encode(map[string]any{"season": now.Format("2006-01"), "state": "inWar", "clans": []any{}, "rounds": []any{map[string]any{"warTags": tags}}})
 		case strings.Contains(r.URL.Path, "/clanwarleagues/wars/"):
-			json.NewEncoder(w).Encode(war())
+			current := war()
+			if strings.HasSuffix(r.URL.Path, "#CWLJ") {
+				current["state"] = "preparation"
+				current["clan"] = map[string]any{"tag": "#PYJ"}
+			}
+			json.NewEncoder(w).Encode(current)
 		case strings.HasSuffix(r.URL.Path, "/currentwar"):
 			fmt.Fprint(w, `{"state":"notInWar"}`)
 		case strings.Contains(r.URL.Path, "/clans/"):
@@ -224,13 +247,49 @@ func main() {
 		}
 		return json.Unmarshal(decoded, &snapshot) == nil && snapshot.State == "preparation"
 	})
+	const groupKey = "cwl-discovery:cwlstate:#PYL"
+	wait(ctx, "persisted preparation group", func() bool {
+		exists, err := cache.Do(ctx, cache.B().Exists().Key(groupKey).Build()).AsInt64()
+		return err == nil && exists == 1
+	})
+	preparedGroup, e := cache.Do(ctx, cache.B().Get().Key(groupKey).Build()).AsBytes()
+	must(e)
+	startsBeforeTransition := battleStarts.Load()
 	preparation.Store(false)
 	wait(ctx, "first battle attack delivered", func() bool { return earlyFeeds.Load() > 0 })
-	time.Sleep(150 * time.Millisecond)
 	stop()
 	check(earlyFeeds.Load() == 1, "first battle hit was duplicated")
+	check(battleStarts.Load() == startsBeforeTransition+1, "battle transition did not announce exactly once")
+	// The war snapshot can commit before a failed group refresh. Replay the
+	// previous group checkpoint while keeping the committed inWar snapshot.
+	must(cache.Do(ctx, cache.B().Set().Key(groupKey).Value(valkey.BinaryString(preparedGroup)).Build()).Error())
+	attack.Store(true)
+	mixedRound.Store(true)
+	previousFeeds := feeds.Load()
+	stop = run()
+	wait(ctx, "new battle hit after replaying the stale group checkpoint", func() bool { return feeds.Load() > previousFeeds })
+	wait(ctx, "group refresh keeps the tracked war in battle", func() bool {
+		raw, err := cache.Do(ctx, cache.B().Get().Key(groupKey).Build()).AsBytes()
+		if err != nil {
+			return false
+		}
+		decoded, err := utils.Decompress(raw)
+		if err != nil {
+			return false
+		}
+		var state struct {
+			BattleTag      string `json:"battle_war_tag"`
+			PreparationTag string `json:"preparation_war_tag"`
+		}
+		return json.Unmarshal(decoded, &state) == nil && state.BattleTag == "#CWLQ" && state.PreparationTag == ""
+	})
+	stop()
+	check(battleStarts.Load() == startsBeforeTransition+1, "stale group checkpoint repeated the CWL battle start")
+	fmt.Println("PASS stale group checkpoint preserves new attacks and does not repeat the CWL start alert")
 	fmt.Println("PASS preparation-to-battle publishes first hit once without waiting for bulk CWL sync")
+	mixedRound.Store(false)
 	transitionScenario.Store(false)
+	attack.Store(false)
 
 	// A terminal snapshot from last month must not suppress this month's group.
 	stale, _ := json.Marshal(map[string]any{"season": now.AddDate(0, -1, 0).Format("2006-01"), "group_state": "ended", "ended": true})
