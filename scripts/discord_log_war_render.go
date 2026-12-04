@@ -150,8 +150,10 @@ func discordWarPanelMessage(event mobileWarEvent, icons discordLogIcons) (discor
 		embed.Timestamp = &event.Timestamp
 	}
 	base := fmt.Sprintf("ck:war:%%s:%s:%d", strings.TrimPrefix(event.ClanTag, "#"), discordWarTime(stringMapValue(war, "preparationStartTime")).Unix())
+	// Use an icon-only refresh button to match ClashKingBot's normalized
+	// refresh controls and avoid reintroducing a text label on panel edits.
 	buttons := discord.NewActionRow(
-		discord.NewSecondaryButton("Refresh", fmt.Sprintf(base, "refresh")),
+		discord.NewSecondaryButton("", fmt.Sprintf(base, "refresh")).WithEmoji(redditButtonEmoji(icons.icon("refresh", "🔄"))),
 		discord.NewSecondaryButton("Attacks", fmt.Sprintf(base, "attacks")),
 		discord.NewSecondaryButton("Defenses", fmt.Sprintf(base, "defenses")),
 		discord.NewSuccessButton("Opponent", fmt.Sprintf(base, "opponent")),

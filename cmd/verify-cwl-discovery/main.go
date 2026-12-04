@@ -91,7 +91,7 @@ func main() {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/emojis"):
-			fmt.Fprint(w, `{"items":[]}`)
+			fmt.Fprint(w, `{"items":[{"id":"999999999999992991","name":"refresh"}]}`)
 		case strings.HasSuffix(r.URL.Path, "/webhooks/"+hook):
 			json.NewEncoder(w).Encode(map[string]any{"id": hook, "type": 1, "guild_id": guild, "channel_id": channel, "application_id": appID, "token": "fixture"})
 		case strings.Contains(r.URL.Path, "/webhooks/"+hook+"/fixture"):
@@ -102,8 +102,26 @@ func main() {
 						Name string `json:"name"`
 					} `json:"fields"`
 				} `json:"embeds"`
+				Components []struct {
+					Components []struct {
+						Label    string `json:"label"`
+						CustomID string `json:"custom_id"`
+						Emoji    *struct {
+							ID   string `json:"id"`
+							Name string `json:"name"`
+						} `json:"emoji"`
+					} `json:"components"`
+				} `json:"components"`
 			}
 			must(json.NewDecoder(r.Body).Decode(&body))
+			for _, row := range body.Components {
+				for _, button := range row.Components {
+					if strings.HasPrefix(button.CustomID, "ck:war:refresh:") {
+						check(button.Label == "", "war panel refresh button must be icon-only")
+						check(button.Emoji != nil && button.Emoji.ID == "999999999999992991" && button.Emoji.Name == "refresh", "war panel refresh button missing refresh emoji")
+					}
+				}
+			}
 			for _, embed := range body.Embeds {
 				for _, field := range embed.Fields {
 					if field.Name == "War Started Against" {
