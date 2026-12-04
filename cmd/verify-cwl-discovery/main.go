@@ -57,7 +57,7 @@ func main() {
 	const appID = "999999999999992902"
 	const hook = "999999999999992903"
 	const channel = "999999999999992904"
-	var attack, preparation, transitionScenario, mixedRound atomic.Bool
+	var attack, preparation, transitionScenario, mixedRound, previousSeasonEndedGroup atomic.Bool
 	var earlyFeeds atomic.Int32
 	var failClan atomic.Bool
 	var panels, feeds, groups, battleStarts atomic.Int32
@@ -123,6 +123,10 @@ func main() {
 			json.NewEncoder(w).Encode(map[string]any{"id": "999999999999992905", "channel_id": channel, "type": 0})
 		case strings.HasSuffix(r.URL.Path, "/currentwar/leaguegroup"):
 			groups.Add(1)
+			if previousSeasonEndedGroup.Load() {
+				json.NewEncoder(w).Encode(map[string]any{"season": now.AddDate(0, -1, 0).Format("2006-01"), "state": "ended", "clans": []any{}, "rounds": []any{}})
+				return
+			}
 			tag := "#CWLP"
 			if transitionScenario.Load() {
 				tag = "#CWLQ"
@@ -299,6 +303,78 @@ func main() {
 	wait(ctx, "previous-season rediscovery", func() bool { return groups.Load() > beforeRediscovery })
 	stop()
 	fmt.Println("PASS previous-season terminal state rediscovers current CWL")
+	// Receiving last month's ended league group after month rollover must not
+	// persist ended=true or last month's raw payload under the current season.
+	must(cache.Do(ctx, cache.B().Del().Key(groupKey).Build()).Error())
+	previousSeasonEndedGroup.Store(true)
+	beforePrevGroup := groups.Load()
+	stop = run()
+	wait(ctx, "previous-season ended API response persisted", func() bool {
+		if groups.Load() <= beforePrevGroup {
+			return false
+		}
+		exists, err := cache.Do(ctx, cache.B().Exists().Key(groupKey).Build()).AsInt64()
+		return err == nil && exists == 1
+	})
+	stop()
+	previousSeasonEndedGroup.Store(false)
+	rawPrevState, e := cache.Do(ctx, cache.B().Get().Key(groupKey).Build()).AsBytes()
+	must(e)
+	decodedPrevState, e := utils.Decompress(rawPrevState)
+	must(e)
+	var prevState struct {
+		Season     string          `json:"season"`
+		GroupState string          `json:"group_state"`
+		Ended      bool            `json:"ended"`
+		NoSpin     bool            `json:"no_spin"`
+		GroupRaw   json.RawMessage `json:"group_raw"`
+	}
+	must(json.Unmarshal(decodedPrevState, &prevState))
+	check(prevState.Season == now.Format("2006-01"), "previous-season ended response stored wrong season")
+	check(prevState.GroupState == "notInWar", "previous-season ended response carried stale group_state: "+prevState.GroupState)
+	check(!prevState.Ended, "previous-season ended response poisoned current season with ended=true")
+	check(len(prevState.GroupRaw) == 0, "previous-season ended response retained prior-season group_raw")
+	check(prevState.NoSpin == (now.UTC().Day() > 3), "previous-season ended response set unexpected no_spin")
+	fmt.Println("PASS previous-season ended API response does not poison current season state")
+	// A poisoned snapshot already stored in Valkey (current season + ended=true
+	// with prior-season group_raw) must self-heal and deliver the active panel and war log.
+	poisoned, _ := json.Marshal(map[string]any{
+		"season":           now.Format("2006-01"),
+		"group_state":      "ended",
+		"ended":            true,
+		"group_checked_at": now.Add(-24 * time.Hour),
+		"group_raw":        map[string]any{"season": now.AddDate(0, -1, 0).Format("2006-01") + "-01", "state": "ended"},
+	})
+	must(cache.Do(ctx, cache.B().Set().Key(groupKey).Value(valkey.BinaryString(utils.Compress(poisoned))).Build()).Error())
+	must(cache.Do(ctx, cache.B().Del().Key("cwl-discovery:cwlwar:CWLP:#PYL").Build()).Error())
+	_, e = db.Exec(ctx, `UPDATE server_logs SET active_war_id = NULL, message_id = NULL WHERE server_id = $1 AND clan_tag = '#PYL' AND type = 'war_panel'`, guild)
+	must(e)
+	groupsBeforeHeal := groups.Load()
+	panelsBeforeHeal := panels.Load()
+	startsBeforeHeal := battleStarts.Load()
+	stop = run()
+	wait(ctx, "poisoned snapshot self-heals and delivers war panel and war log", func() bool {
+		return groups.Load() > groupsBeforeHeal && panels.Load() > panelsBeforeHeal && battleStarts.Load() > startsBeforeHeal
+	})
+	wait(ctx, "self-healed snapshot stores active current-season battle", func() bool {
+		raw, err := cache.Do(ctx, cache.B().Get().Key(groupKey).Build()).AsBytes()
+		if err != nil {
+			return false
+		}
+		decoded, err := utils.Decompress(raw)
+		if err != nil {
+			return false
+		}
+		var state struct {
+			Season     string `json:"season"`
+			GroupState string `json:"group_state"`
+			Ended      bool   `json:"ended"`
+			BattleTag  string `json:"battle_war_tag"`
+		}
+		return json.Unmarshal(decoded, &state) == nil && state.Season == now.Format("2006-01") && state.GroupState == "inWar" && !state.Ended && state.BattleTag == "#CWLP"
+	})
+	stop()
+	fmt.Println("PASS poisoned current-season ended snapshot self-heals and restores war panel and war log")
 	// Known nonparticipants stay suppressed after signup instead of being fetched every cycle.
 	terminal, _ := json.Marshal(map[string]any{"season": now.Format("2006-01"), "group_state": "notInWar", "no_spin": true})
 	must(cache.Do(ctx, cache.B().Set().Key("cwl-discovery:cwlstate:#PYL").Value(valkey.BinaryString(utils.Compress(terminal))).Build()).Error())
