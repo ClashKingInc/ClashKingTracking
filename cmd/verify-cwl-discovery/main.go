@@ -57,7 +57,7 @@ func main() {
 	const appID = "999999999999992902"
 	const hook = "999999999999992903"
 	const channel = "999999999999992904"
-	var attack, preparation, transitionScenario, mixedRound, previousSeasonEndedGroup atomic.Bool
+	var attack, preparation, transitionScenario, mixedRound, previousSeasonEndedGroup, rolloverLagScenario, rolloverBattleReady atomic.Bool
 	var earlyFeeds atomic.Int32
 	var failClan atomic.Bool
 	var panels, feeds, groups, battleStarts atomic.Int32
@@ -127,6 +127,10 @@ func main() {
 				json.NewEncoder(w).Encode(map[string]any{"season": now.AddDate(0, -1, 0).Format("2006-01"), "state": "ended", "clans": []any{}, "rounds": []any{}})
 				return
 			}
+			if rolloverLagScenario.Load() {
+				json.NewEncoder(w).Encode(map[string]any{"season": now.Format("2006-01"), "state": "inWar", "clans": []any{}, "rounds": []any{map[string]any{"warTags": []string{"#CWLR1"}}, map[string]any{"warTags": []string{"#CWLR2"}}}})
+				return
+			}
 			tag := "#CWLP"
 			if transitionScenario.Load() {
 				tag = "#CWLQ"
@@ -141,6 +145,24 @@ func main() {
 			if strings.HasSuffix(r.URL.Path, "#CWLJ") {
 				current["state"] = "preparation"
 				current["clan"] = map[string]any{"tag": "#PYJ"}
+			} else if strings.HasSuffix(r.URL.Path, "#CWLR1") {
+				current["tag"] = "#CWLR1"
+				current["preparationStartTime"] = stamp(now.Add(-24 * time.Hour))
+				current["startTime"] = stamp(now.Add(-time.Minute))
+				current["endTime"] = stamp(now.Add(23 * time.Hour))
+				current["opponent"] = map[string]any{"tag": "#PYR1", "name": "Round 1 Opponent", "clanLevel": 10, "badgeUrls": map[string]string{}, "attacks": 0, "stars": 0, "destructionPercentage": 0, "members": []any{map[string]any{"tag": "#PYG", "name": "Defender", "townhallLevel": 16, "mapPosition": 1}}}
+				if rolloverBattleReady.Load() {
+					current["state"] = "inWar"
+				} else {
+					current["state"] = "preparation"
+				}
+			} else if strings.HasSuffix(r.URL.Path, "#CWLR2") {
+				current["tag"] = "#CWLR2"
+				current["state"] = "preparation"
+				current["preparationStartTime"] = stamp(now)
+				current["startTime"] = stamp(now.Add(24 * time.Hour))
+				current["endTime"] = stamp(now.Add(48 * time.Hour))
+				current["opponent"] = map[string]any{"tag": "#PYR2", "name": "Round 2 Opponent", "clanLevel": 10, "badgeUrls": map[string]string{}, "attacks": 0, "stars": 0, "destructionPercentage": 0, "members": []any{map[string]any{"tag": "#PYG", "name": "Defender", "townhallLevel": 16, "mapPosition": 1}}}
 			}
 			json.NewEncoder(w).Encode(current)
 		case strings.HasSuffix(r.URL.Path, "/currentwar"):
@@ -189,9 +211,11 @@ func main() {
 	}()
 	run := func() context.CancelFunc {
 		runCtx, stop := context.WithCancel(ctx)
+		runApp := *app
+		runApp.Availability = platform.NewAvailabilityGate(nil)
 		done := make(chan error, 1)
 		go func() {
-			err := scripts.NewTrackedClansDomain().Run(runCtx, app)
+			err := scripts.NewTrackedClansDomain().Run(runCtx, &runApp)
 			if runCtx.Err() == nil {
 				panic(fmt.Sprintf("tracking exited early: %v", err))
 			}
@@ -375,6 +399,81 @@ func main() {
 	})
 	stop()
 	fmt.Println("PASS poisoned current-season ended snapshot self-heals and restores war panel and war log")
+	// During a round rollover, Supercell can expose Round N+1 in preparation
+	// while Round N's war response lags in preparation. Tracking must keep
+	// polling Round N without hijacking the war panel onto Round N+1.
+	rolloverLagScenario.Store(true)
+	rolloverBattleReady.Store(false)
+	must(cache.Do(ctx, cache.B().Del().Key(groupKey, "cwl-discovery:cwlwar:CWLR1:#PYL", "cwl-discovery:cwlwar:CWLR2:#PYL").Build()).Error())
+	priorWarID := fmt.Sprintf("#PYLv#PRIOR-%d", now.Add(-48*time.Hour).Unix())
+	_, e = db.Exec(ctx, `UPDATE server_logs SET active_war_id = $2, message_id = '999999999999992990' WHERE server_id = $1 AND clan_tag = '#PYL' AND type = 'war_panel'`, guild, priorWarID)
+	must(e)
+	stop = run()
+	wait(ctx, "rollover lag retains previous round in preparation_war_tag", func() bool {
+		raw, err := cache.Do(ctx, cache.B().Get().Key(groupKey).Build()).AsBytes()
+		if err != nil {
+			return false
+		}
+		decoded, err := utils.Decompress(raw)
+		if err != nil {
+			return false
+		}
+		var state struct {
+			BattleTag      string `json:"battle_war_tag"`
+			PreparationTag string `json:"preparation_war_tag"`
+		}
+		return json.Unmarshal(decoded, &state) == nil && state.BattleTag == "" && state.PreparationTag == "#CWLR1"
+	})
+	time.Sleep(300 * time.Millisecond)
+	var activeAfterLag string
+	must(db.QueryRow(ctx, `SELECT COALESCE(active_war_id, '') FROM server_logs WHERE server_id = $1 AND clan_tag = '#PYL' AND type = 'war_panel'`, guild).Scan(&activeAfterLag))
+	check(activeAfterLag == priorWarID, "round 2+ preparation prematurely overwrote war_panel: "+activeAfterLag)
+	rolloverBattleReady.Store(true)
+	expectedRound1ID := fmt.Sprintf("#PYLv#PYR1-%d", now.Add(-24*time.Hour).Unix())
+	wait(ctx, "lagged round transitions to battle and updates war_panel", func() bool {
+		var currentID string
+		if err := db.QueryRow(ctx, `SELECT COALESCE(active_war_id, '') FROM server_logs WHERE server_id = $1 AND clan_tag = '#PYL' AND type = 'war_panel'`, guild).Scan(&currentID); err != nil {
+			return false
+		}
+		return currentID == expectedRound1ID
+	})
+	wait(ctx, "group refresh tracks both active battle and next preparation", func() bool {
+		raw, err := cache.Do(ctx, cache.B().Get().Key(groupKey).Build()).AsBytes()
+		if err != nil {
+			return false
+		}
+		decoded, err := utils.Decompress(raw)
+		if err != nil {
+			return false
+		}
+		var state struct {
+			BattleTag      string `json:"battle_war_tag"`
+			PreparationTag string `json:"preparation_war_tag"`
+		}
+		return json.Unmarshal(decoded, &state) == nil && state.BattleTag == "#CWLR1" && state.PreparationTag == "#CWLR2"
+	})
+	stop()
+	rolloverLagScenario.Store(false)
+	rolloverBattleReady.Store(false)
+	fmt.Println("PASS CWL round rollover lag keeps polling current round and does not hijack war panel onto tomorrow's prep")
+	// A war_panel row already locked onto tomorrow's overlapping CWL prep
+	// (oldPrep > newPrep && oldPrep < liveBattleEndTime) must self-heal when
+	// a live inWar event arrives.
+	futurePrepID := fmt.Sprintf("#PYLv#FUTURE-%d", now.Unix())
+	_, e = db.Exec(ctx, `UPDATE server_logs SET active_war_id = $2, message_id = '999999999999992999' WHERE server_id = $1 AND clan_tag = '#PYL' AND type = 'war_panel'`, guild, futurePrepID)
+	must(e)
+	must(cache.Do(ctx, cache.B().Del().Key(groupKey, "cwl-discovery:cwlwar:CWLP:#PYL").Build()).Error())
+	expectedBattleID := fmt.Sprintf("#PYLv#PYQ-%d", now.Add(-25*time.Hour).Unix())
+	stop = run()
+	wait(ctx, "live battle replaces war_panel locked on future overlapping prep", func() bool {
+		var currentID string
+		if err := db.QueryRow(ctx, `SELECT COALESCE(active_war_id, '') FROM server_logs WHERE server_id = $1 AND clan_tag = '#PYL' AND type = 'war_panel'`, guild).Scan(&currentID); err != nil {
+			return false
+		}
+		return currentID == expectedBattleID
+	})
+	stop()
+	fmt.Println("PASS war_panel locked on future overlapping CWL prep self-heals to live battle")
 	// Known nonparticipants stay suppressed after signup instead of being fetched every cycle.
 	terminal, _ := json.Marshal(map[string]any{"season": now.Format("2006-01"), "group_state": "notInWar", "no_spin": true})
 	must(cache.Do(ctx, cache.B().Set().Key("cwl-discovery:cwlstate:#PYL").Value(valkey.BinaryString(utils.Compress(terminal))).Build()).Error())

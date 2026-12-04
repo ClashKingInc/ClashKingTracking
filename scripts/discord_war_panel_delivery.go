@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/rest"
@@ -56,7 +57,8 @@ func (w *discordDeliveryWorker) deliverWarPanel(ctx context.Context, event mobil
 	if disabled || current.WebhookID != target.WebhookID || current.ThreadID != target.ThreadID {
 		return nil // Configuration changed after the destination snapshot.
 	}
-	if warPanelOperation(current.ActiveWarID, current.MessageID, identity) == "skip" {
+	op := warPanelOperation(current.ActiveWarID, current.MessageID, identity, event, time.Now().UTC())
+	if op == "skip" {
 		return nil
 	}
 	webhookID, err := snowflake.Parse(resolved.WebhookID)
@@ -70,7 +72,7 @@ func (w *discordDeliveryWorker) deliverWarPanel(ctx context.Context, event mobil
 			return err
 		}
 	}
-	if warPanelOperation(current.ActiveWarID, current.MessageID, identity) == "edit" {
+	if op == "edit" {
 		messageID, err := snowflake.Parse(current.MessageID)
 		if err == nil {
 			_, err = w.client.Rest.UpdateWebhookMessage(webhookID, resolved.Secret, messageID,
@@ -109,7 +111,7 @@ func (w *discordDeliveryWorker) deliverWarPanel(ctx context.Context, event mobil
 	return w.sendWarResultOnce(ctx, event, resolved)
 }
 
-func warPanelOperation(activeWarID, messageID, incomingWarID string) string {
+func warPanelOperation(activeWarID, messageID, incomingWarID string, event mobileWarEvent, now time.Time) string {
 	if incomingWarID == "" {
 		return "skip"
 	}
@@ -120,6 +122,15 @@ func warPanelOperation(activeWarID, messageID, incomingWarID string) string {
 		oldPrep, oldErr := strconv.ParseInt(activeWarID[strings.LastIndex(activeWarID, "-")+1:], 10, 64)
 		newPrep, newErr := strconv.ParseInt(incomingWarID[strings.LastIndex(incomingWarID, "-")+1:], 10, 64)
 		if oldErr == nil && newErr == nil && oldPrep > newPrep {
+			// During CWL, tomorrow's preparation round starts while today's
+			// battle is still live (oldPrep < endTime). Allow a live inWar
+			// battle to replace a panel previously locked onto that future prep,
+			// while still skipping stale/ended replays from older wars.
+			war, _ := mapValue(event.Value["war"])
+			endTime := discordWarTime(stringMapValue(war, "endTime"))
+			if stringMapValue(war, "state") == "inWar" && endTime.After(now) && oldPrep < endTime.Unix() {
+				return "create"
+			}
 			return "skip"
 		}
 	}
