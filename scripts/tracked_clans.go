@@ -984,7 +984,7 @@ func (d *trackedClansDomain) processCWLTarget(ctx context.Context, app *platform
 			} else if war.State == clashy.WarStateEnded {
 				current.PreparationWarTag = ""
 				refreshGroup = true
-			} else if err := d.handleCWLWarChange(ctx, app, tag, warTag, *war, raw, current.GroupRaw, cwlWarPreparation, false, current.BattleWarTag == ""); err != nil {
+			} else if err := d.handleCWLWarChange(ctx, app, tag, warTag, *war, raw, current.GroupRaw, cwlWarPreparation, false, current.BattleWarTag == "" && isFirstCWLRoundRaw(current.GroupRaw)); err != nil {
 				return err
 			}
 		}
@@ -1036,7 +1036,11 @@ func (d *trackedClansDomain) processCWLTarget(ctx context.Context, app *platform
 	}
 	if resolved.preparation != nil && resolved.preparationTag != resolved.battleTag {
 		announce := previousPreparationTag != resolved.preparationTag
-		if err := d.handleCWLWarChange(ctx, app, tag, resolved.preparationTag, *resolved.preparation.war, resolved.preparation.raw, currentState.GroupRaw, cwlWarPreparation, announce, resolved.battle == nil); err != nil {
+		// Only Round 1 preparation owns the war panel before battle starts.
+		// From Round 2 onward, a preparation war belongs to tomorrow's round and
+		// must never hijack or prematurely create the war panel during rollover.
+		panelTarget := resolved.battle == nil && resolved.roundCount <= 1
+		if err := d.handleCWLWarChange(ctx, app, tag, resolved.preparationTag, *resolved.preparation.war, resolved.preparation.raw, currentState.GroupRaw, cwlWarPreparation, announce, panelTarget); err != nil {
 			return err
 		}
 	}
@@ -1063,6 +1067,7 @@ type resolvedClanCWLWars struct {
 	preparationTag string
 	battle         *cwlWarFetchResult
 	preparation    *cwlWarFetchResult
+	roundCount     int
 }
 
 func (d *trackedClansDomain) resolveClanCWLWars(ctx context.Context, app *platform.App, limiter *clashy.Limiter, cache *cwlCycleWarCache, clanTag string, group *clashy.ClanWarLeagueGroup) (resolvedClanCWLWars, error) {
@@ -1071,6 +1076,7 @@ func (d *trackedClansDomain) resolveClanCWLWars(ctx context.Context, app *platfo
 		return out, nil
 	}
 	rounds := validCWLWarTagRounds(group)
+	out.roundCount = len(rounds)
 	if len(rounds) == 0 {
 		return out, nil
 	}
@@ -1093,16 +1099,36 @@ func (d *trackedClansDomain) resolveClanCWLWars(ctx context.Context, app *platfo
 	}
 
 	// The previous round can still be in battle while the latest prepares.
+	// Around round rollover Supercell's cached war response for the previous
+	// round can also lag in preparation after the next round's tags appear.
+	// Keep polling that previous round so battle start is detected immediately
+	// instead of jumping ahead to tomorrow's preparation round for 15 minutes.
 	if len(rounds) > 1 {
 		battleTag, battle, err := d.findClanCWLWarCached(ctx, app, limiter, cache, clanTag, rounds[len(rounds)-2])
 		if err != nil {
 			return out, err
 		}
-		if battle != nil && battle.war.State == clashy.WarStateInWar {
-			out.battleTag, out.battle = battleTag, battle
+		if battle != nil {
+			switch battle.war.State {
+			case clashy.WarStateInWar:
+				out.battleTag, out.battle = battleTag, battle
+			case clashy.WarStatePreparation:
+				out.preparationTag, out.preparation = battleTag, battle
+			}
 		}
 	}
 	return out, nil
+}
+
+func isFirstCWLRoundRaw(groupRaw json.RawMessage) bool {
+	if len(groupRaw) == 0 {
+		return false
+	}
+	var group clashy.ClanWarLeagueGroup
+	if err := json.Unmarshal(groupRaw, &group); err != nil {
+		return false
+	}
+	return len(validCWLWarTagRounds(&group)) <= 1
 }
 
 func validCWLWarTagRounds(group *clashy.ClanWarLeagueGroup) [][]string {
