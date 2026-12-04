@@ -926,6 +926,13 @@ func (d *trackedClansDomain) processCWLTarget(ctx context.Context, app *platform
 		return err
 	}
 	season := utils.CurrentSeason(now)
+	if ok && poisonedPreviousSeasonCWLState(*state, season) {
+		// Earlier releases stamped the current season onto a previous season's
+		// ended league group without clearing Ended or GroupState. Drop that
+		// poisoned snapshot so affected clans rediscover this month's CWL.
+		ok = false
+		state = nil
+	}
 	if ok {
 		state.Season = cwlSeasonMonth(state.Season)
 		d.setCWLActive(tag, state.Season == season && !state.Ended && !state.NoSpin && (state.BattleWarTag != "" || state.PreparationWarTag != "" || state.GroupState == "preparation" || state.GroupState == "inWar"))
@@ -990,28 +997,23 @@ func (d *trackedClansDomain) processCWLTarget(ctx context.Context, app *platform
 	if err != nil {
 		return err
 	}
-	if group == nil {
-		current.GroupCheckedAt = now
-		current.GroupState = "notInWar"
-		current.Season = season
-		current.NoSpin = cwlSignupClosed(now)
+	if group == nil || groupNotInThisSeason(group, now) {
+		// Remember that this clan was checked this season without carrying a
+		// prior season's terminal "ended" state, raw group payload, or stale
+		// war tags into the current month. During signup it keeps polling;
+		// once signup closes, NoSpin stops further lookups for the month.
+		notActive := botCWLState{
+			Season:         season,
+			GroupState:     "notInWar",
+			GroupCheckedAt: now,
+			NoSpin:         cwlSignupClosed(now),
+		}
 		d.setCWLActive(tag, false)
-		return storeTrackedClanValue(ctx, d.snapshots, d.snapshotPrefix, d.cwlStateSnapshot, tag, current)
+		return storeTrackedClanValue(ctx, d.snapshots, d.snapshotPrefix, d.cwlStateSnapshot, tag, notActive)
 	}
 	currentState := cwlStateFromGroup(group, raw, now)
 	currentState.GroupCheckedAt = now
 	currentState.GroupRaw = append(json.RawMessage(nil), raw...)
-	if groupNotInThisSeason(group, now) {
-		// Remember that this clan was checked this season. If it signs up before
-		// the deadline, the later transition can be distinguished from a cold
-		// process start without polling beyond the third.
-		currentState.Season = season
-		if cwlSignupClosed(now) {
-			currentState.NoSpin = true
-		}
-		d.setCWLActive(tag, false)
-		return storeTrackedClanValue(ctx, d.snapshots, d.snapshotPrefix, d.cwlStateSnapshot, tag, currentState)
-	}
 	if currentState.Ended {
 		d.setCWLActive(tag, false)
 		return storeTrackedClanValue(ctx, d.snapshots, d.snapshotPrefix, d.cwlStateSnapshot, tag, currentState)
@@ -1300,6 +1302,9 @@ func storeTrackedClanValue(ctx context.Context, store trackedClanSnapshotStore, 
 func shouldPollCWL(now time.Time, state botCWLState) bool {
 	season := utils.CurrentSeason(now)
 	state.Season = cwlSeasonMonth(state.Season)
+	if poisonedPreviousSeasonCWLState(state, season) {
+		return true
+	}
 	if state.Season == season && (state.Ended || state.NoSpin) {
 		return false
 	}
@@ -1310,6 +1315,22 @@ func shouldPollCWL(now time.Time, state botCWLState) bool {
 		return true
 	}
 	return state.Season == season && state.GroupState != "" && state.GroupState != "ended"
+}
+
+// poisonedPreviousSeasonCWLState detects snapshots written before the month
+// rollover fix, where Season was overwritten to the current month while
+// GroupRaw still held the prior month's ended group.
+func poisonedPreviousSeasonCWLState(state botCWLState, season string) bool {
+	if cwlSeasonMonth(state.Season) != season || len(state.GroupRaw) == 0 {
+		return false
+	}
+	var group struct {
+		Season string `json:"season"`
+	}
+	if err := json.Unmarshal(state.GroupRaw, &group); err != nil {
+		return false
+	}
+	return group.Season != "" && cwlSeasonMonth(group.Season) != season
 }
 
 func cwlDiscoveryWindow(now time.Time) bool {
