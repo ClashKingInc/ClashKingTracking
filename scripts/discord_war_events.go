@@ -2,6 +2,7 @@ package scripts
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -57,6 +58,11 @@ func (w *discordDeliveryWorker) refreshWarEvent(ctx context.Context, server, cla
 		wars[clan] = result
 	}
 	if result.Err != nil {
+		var private *clashy.PrivateWarLog
+		var forbidden *clashy.Forbidden
+		if errors.As(result.Err, &private) || errors.As(result.Err, &forbidden) {
+			return nil
+		}
 		return result.Err
 	}
 	war := result.War
@@ -111,6 +117,13 @@ func (w *discordDeliveryWorker) refreshWarEvent(ctx context.Context, server, cla
 	}
 	name := cut(fmt.Sprintf("%s war · %s", kind, war.Clan.Name), 100)
 	description := fmt.Sprintf("%s vs %s\nWar size: %d v %d\nBattle starts: <t:%d:F>\nWar ends: <t:%d:F>\n%s", cut(war.Clan.Name, 100), cut(war.Opponent.Name, 100), war.TeamSize, war.TeamSize, war.StartTime.Time.Unix(), war.EndTime.Time.Unix(), marker)
-	_, err = w.client.Rest.CreateGuildScheduledEvent(guild, discord.GuildScheduledEventCreate{Name: name, Description: description, PrivacyLevel: discord.ScheduledEventPrivacyLevelGuildOnly, EntityType: discord.ScheduledEventEntityTypeExternal, EntityMetaData: &discord.EntityMetaData{Location: cut(war.Clan.Name+" vs "+war.Opponent.Name, 100)}, ScheduledStartTime: now.Add(30 * time.Second), ScheduledEndTime: &war.EndTime.Time}, rest.WithCtx(ctx))
+	// Compute start time from the current clock rather than the loop-start `now`:
+	// scanning many guilds takes >30s, which otherwise puts ScheduledStartTime in
+	// the past and triggers Discord GUILD_SCHEDULED_EVENT_SCHEDULE_PAST errors.
+	startAt := time.Now().UTC().Add(30 * time.Second)
+	if !war.EndTime.Time.After(startAt) {
+		return nil
+	}
+	_, err = w.client.Rest.CreateGuildScheduledEvent(guild, discord.GuildScheduledEventCreate{Name: name, Description: description, PrivacyLevel: discord.ScheduledEventPrivacyLevelGuildOnly, EntityType: discord.ScheduledEventEntityTypeExternal, EntityMetaData: &discord.EntityMetaData{Location: cut(war.Clan.Name+" vs "+war.Opponent.Name, 100)}, ScheduledStartTime: startAt, ScheduledEndTime: &war.EndTime.Time}, rest.WithCtx(ctx))
 	return err
 }

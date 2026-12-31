@@ -91,8 +91,11 @@ func (w *discordDeliveryWorker) countdownText(ctx context.Context, c countdownCh
 			wars[c.Clan] = result
 		}
 		if result.Err != nil {
+			// Supercell returns 403 accessDenied (decoded as Forbidden) as well
+			// as accessDenied.privateWarLog when a clan's war log is private.
 			var private *clashy.PrivateWarLog
-			if errors.As(result.Err, &private) {
+			var forbidden *clashy.Forbidden
+			if errors.As(result.Err, &private) || errors.As(result.Err, &forbidden) {
 				return "War log private", nil
 			}
 			return "", result.Err

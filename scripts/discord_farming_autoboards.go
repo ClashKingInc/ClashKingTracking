@@ -51,7 +51,11 @@ func (w *discordDeliveryWorker) refreshDueFarmingBoards(ctx context.Context) err
 		}
 		if err = w.deliverFarmingBoard(ctx, b); err != nil {
 			w.app.Logger.Error("farming autoboard delivery failed", "board_id", b.ID, "err", err)
-			if _, updateErr := w.pool.Exec(ctx, `UPDATE autoboards SET next_run_at=now()+interval '1 minute' WHERE id=$1::uuid AND updated_at=$2`, b.ID, b.Revision); updateErr != nil {
+			retryDelay := "1 minute"
+			if _, permanent := permanentDiscordDestinationFailure(err); permanent {
+				retryDelay = "15 minutes"
+			}
+			if _, updateErr := w.pool.Exec(ctx, `UPDATE autoboards SET next_run_at=now()+$3::interval WHERE id=$1::uuid AND updated_at=$2`, b.ID, b.Revision, retryDelay); updateErr != nil {
 				return updateErr
 			}
 		}

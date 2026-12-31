@@ -72,9 +72,15 @@ func (w *discordDeliveryWorker) refreshDueDonationBoards(ctx context.Context) er
 		}
 		if err = w.deliverDonationBoard(ctx, board); err != nil {
 			w.app.Logger.Error("donation autoboard delivery failed", "board_id", board.ID, "err", err)
-			// Best effort: retain an existing message, and retry from current data
-			// after one minute. A crash between send and save can create a duplicate.
-			if _, updateErr := w.pool.Exec(ctx, `UPDATE autoboards SET next_run_at=now()+interval '1 minute' WHERE id=$1::uuid AND updated_at=$2`, board.ID, board.Revision); updateErr != nil {
+			// Best effort: retain an existing message and retry from current data.
+			// Back off permanent destination errors (e.g. deleted webhook) to 15m so
+			// stale boards do not hammer Discord every minute while still preserving
+			// the row if the destination is restored.
+			retryDelay := "1 minute"
+			if _, permanent := permanentDiscordDestinationFailure(err); permanent {
+				retryDelay = "15 minutes"
+			}
+			if _, updateErr := w.pool.Exec(ctx, `UPDATE autoboards SET next_run_at=now()+$3::interval WHERE id=$1::uuid AND updated_at=$2`, board.ID, board.Revision, retryDelay); updateErr != nil {
 				return updateErr
 			}
 		}
