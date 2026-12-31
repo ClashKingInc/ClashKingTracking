@@ -62,6 +62,9 @@ func main() {
 	var failClan atomic.Bool
 	var panels, feeds, groups, battleStarts atomic.Int32
 	now := time.Now().UTC()
+	// Anchor on the first of the month before subtracting one month so day-31
+	// runs (e.g. Dec 31 -> Nov 31 -> Dec 1) never normalize back into the current season.
+	previousSeason := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC).AddDate(0, -1, 0).Format("2006-01")
 	stamp := func(t time.Time) string { return t.Format("20060102T150405.000Z") }
 	war := func() map[string]any {
 		old := map[string]any{"tag": "#PYC", "name": "Already Hit", "townhallLevel": 16, "mapPosition": 2, "attacks": []any{map[string]any{"attackerTag": "#PYC", "defenderTag": "#PYG", "stars": 2, "destructionPercentage": 80, "order": 1, "duration": 90}}}
@@ -142,7 +145,7 @@ func main() {
 		case strings.HasSuffix(r.URL.Path, "/currentwar/leaguegroup"):
 			groups.Add(1)
 			if previousSeasonEndedGroup.Load() {
-				json.NewEncoder(w).Encode(map[string]any{"season": now.AddDate(0, -1, 0).Format("2006-01"), "state": "ended", "clans": []any{}, "rounds": []any{}})
+				json.NewEncoder(w).Encode(map[string]any{"season": previousSeason, "state": "ended", "clans": []any{}, "rounds": []any{}})
 				return
 			}
 			if rolloverLagScenario.Load() {
@@ -338,7 +341,7 @@ func main() {
 	attack.Store(false)
 
 	// A terminal snapshot from last month must not suppress this month's group.
-	stale, _ := json.Marshal(map[string]any{"season": now.AddDate(0, -1, 0).Format("2006-01"), "group_state": "ended", "ended": true})
+	stale, _ := json.Marshal(map[string]any{"season": previousSeason, "group_state": "ended", "ended": true})
 	must(cache.Do(ctx, cache.B().Set().Key("cwl-discovery:cwlstate:#PYL").Value(valkey.BinaryString(utils.Compress(stale))).Build()).Error())
 	beforeRediscovery := groups.Load()
 	stop = run()
@@ -385,7 +388,7 @@ func main() {
 		"group_state":      "ended",
 		"ended":            true,
 		"group_checked_at": now.Add(-24 * time.Hour),
-		"group_raw":        map[string]any{"season": now.AddDate(0, -1, 0).Format("2006-01") + "-01", "state": "ended"},
+		"group_raw":        map[string]any{"season": previousSeason + "-01", "state": "ended"},
 	})
 	must(cache.Do(ctx, cache.B().Set().Key(groupKey).Value(valkey.BinaryString(utils.Compress(poisoned))).Build()).Error())
 	must(cache.Do(ctx, cache.B().Del().Key("cwl-discovery:cwlwar:CWLP:#PYL").Build()).Error())
