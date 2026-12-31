@@ -92,7 +92,7 @@ func New(ctx context.Context, cfg Config) (*App, error) {
 			}
 			return nil, err
 		}
-	} else if !cfg.MockDB && cfg.TimescaleURL != "" {
+	} else if !cfg.MockDB && !cfg.DryRun && cfg.TimescaleURL != "" {
 		_, err = retryStartupDependency(ctx, cfg.RunOnce, logger, "timescale", func(attemptCtx context.Context) (struct{}, error) {
 			pool, poolErr := pgxpool.New(attemptCtx, cfg.TimescaleURL)
 			if poolErr != nil {
